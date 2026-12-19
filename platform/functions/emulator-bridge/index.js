@@ -42,6 +42,17 @@ const DEADLINE_MARGIN_MS = 300;
 const EMULATOR_RUN_LIMIT_MS = 30000;
 /** Allowance for clock difference between the emulator's sandbox and the machine running the CLI. */
 const PING_CLOCK_SLACK_MS = 5000;
+/**
+ * Sources of a batch of records that a service delivers and nobody waits on. A caller that waits
+ * (an HTTP API, a direct invoke, a Step Functions task) keeps the 30-second clock.
+ */
+const BACKGROUND_RECORD_SOURCES = new Set(["aws:sqs", "aws:sns", "aws:s3", "aws:dynamodb", "aws:kinesis"]);
+/**
+ * Set to "true" on a function to say nobody waits on any of its invocations. For a function that is
+ * invoked in the background with an event of its own shape, such as a schedule with a custom event
+ * or an asynchronous invoke, which the stub cannot tell from an invocation someone waits on.
+ */
+const BACKGROUND_ENV_FLAG = "SST_LIVE_BACKGROUND";
 
 /** Variables that describe the sandbox, not the function, and must not reach the local worker. */
 const ENV_BLOCKLIST = new Set([
@@ -110,15 +121,45 @@ function getRemainingMs(context, startedAt) {
   return Math.min(context.getRemainingTimeInMillis(), EMULATOR_RUN_LIMIT_MS - (Date.now() - startedAt));
 }
 
+/**
+ * Whether nobody waits on this invocation's answer: an event bus or schedule event, a batch of
+ * records a service delivers, or any invocation of a function flagged as background. The local
+ * worker may then finish after the emulator has stopped the stub.
+ */
+function isBackgroundInvocation(event, environment) {
+  if (environment[BACKGROUND_ENV_FLAG] === "true") {
+    return true;
+  }
+  if (event === null || typeof event !== "object") {
+    return false;
+  }
+  const isBusEvent = typeof event["detail-type"] === "string" && typeof event.source === "string" && "detail" in event;
+  if (isBusEvent) {
+    return true;
+  }
+  const firstRecord = Array.isArray(event.Records) ? event.Records[0] : undefined;
+  const recordSource = firstRecord ? firstRecord.eventSource || firstRecord.EventSource : undefined;
+  return BACKGROUND_RECORD_SOURCES.has(recordSource);
+}
+
+/**
+ * The deadline the local worker is given. An invocation someone waits on ends with the emulator's
+ * run limit. A background invocation gets the function's own timeout, because the worker goes on
+ * after the stub has answered.
+ */
+function getWorkerDeadlineMs(context, startedAt, isBackground) {
+  return Date.now() + (isBackground ? context.getRemainingTimeInMillis() : getRemainingMs(context, startedAt));
+}
+
 /** The invocation as the Lambda runtime API would hand it to a worker. */
-function toRuntimeResponse(event, context, startedAt) {
+function toRuntimeResponse(event, context, startedAt, isBackground) {
   const body = JSON.stringify(event === undefined ? null : event);
   const headers = [
     "HTTP/1.1 200 OK",
     "Content-Type: application/json",
     `Content-Length: ${Buffer.byteLength(body, "utf8")}`,
     `Lambda-Runtime-Aws-Request-Id: ${context.awsRequestId}`,
-    `Lambda-Runtime-Deadline-Ms: ${Date.now() + getRemainingMs(context, startedAt)}`,
+    `Lambda-Runtime-Deadline-Ms: ${getWorkerDeadlineMs(context, startedAt, isBackground)}`,
     `Lambda-Runtime-Invoked-Function-Arn: ${context.invokedFunctionArn}`,
   ];
   if (process.env._X_AMZN_TRACE_ID) {
@@ -174,6 +215,7 @@ exports.handler = async (event, context) => {
   const workerID = context.functionName;
   const requestID = context.awsRequestId;
   const startedAt = Date.now();
+  const isBackground = isBackgroundInvocation(event, process.env);
 
   const environment = Object.entries(process.env)
     .filter(([key]) => !ENV_BLOCKLIST.has(key) && !key.startsWith("_LAMBDA_"))
@@ -181,7 +223,7 @@ exports.handler = async (event, context) => {
 
   await sendPackets(queueUrl, workerID, [
     ...toPackets(MESSAGE_INIT, workerID, `init-${requestID}`, JSON.stringify({ functionID: process.env.SST_FUNCTION_ID, environment })),
-    ...toPackets(MESSAGE_NEXT, workerID, `next-${requestID}`, toRuntimeResponse(event, context, startedAt)),
+    ...toPackets(MESSAGE_NEXT, workerID, `next-${requestID}`, toRuntimeResponse(event, context, startedAt, isBackground)),
   ]);
 
   let isPinged = false;
@@ -214,5 +256,17 @@ exports.handler = async (event, context) => {
     await sleep(Math.min(pollIntervalMs, Math.max(getRemainingMs(context, startedAt) - DEADLINE_MARGIN_MS, 0)));
     pollIntervalMs *= POLL_GROWTH;
   }
+  if (isBackground) {
+    // The emulator stops the stub here, whatever the function's timeout. Nobody waits on the answer,
+    // so the invocation is reported as done and the local worker finishes it. What the worker does
+    // after this point, a failure included, never reaches the emulator: it is not retried and goes
+    // to no failure queue.
+    console.log(`sst live bridge: ${workerID} is still running in sst dev; reported to the emulator as done`);
+    return undefined;
+  }
   throw new Error(`sst live bridge: no response from the local worker for ${workerID} before the function timeout`);
 };
+
+/** Exported for tests; the Lambda runtime only uses `handler`. */
+exports.isBackgroundInvocation = isBackgroundInvocation;
+exports.getWorkerDeadlineMs = getWorkerDeadlineMs;

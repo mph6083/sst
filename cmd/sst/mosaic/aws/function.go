@@ -83,13 +83,13 @@ func function(ctx context.Context, input input) {
 	workerShutdownChan := make(chan *WorkerInfo, 1000)
 	nextChan := map[string]chan io.Reader{}
 	workers := map[string]*WorkerInfo{}
-	evts := bus.Subscribe(&watcher.FileChangedEvent{}, &project.CompleteEvent{}, &runtime.BuildInput{}, &FunctionInvokedEvent{})
+	evts := bus.Subscribe(&watcher.FileChangedEvent{}, &project.CompleteEvent{}, &runtime.BuildInput{}, &FunctionInvokedEvent{}, &FunctionResponseEvent{}, &FunctionErrorEvent{})
 	go fileLogger(input.project)
 
 	input.server.Mux.HandleFunc(`/lambda/{workerID}/2018-06-01/runtime/invocation/next`, func(w http.ResponseWriter, r *http.Request) {
 		log.Info("got next request", "workerID", r.PathValue("workerID"))
 		workerID := r.PathValue("workerID")
-		ch := nextChan[workerID]
+		ch := nextChan[queueKey(workerID)]
 		select {
 		case <-r.Context().Done():
 			log.Info("worker disconnected", "workerID", workerID)
@@ -295,6 +295,45 @@ func function(ctx context.Context, input input) {
 		}
 	}
 
+	// On AWS Emulator a function's invocations all name one worker. pending counts, per queue, the
+	// invocations that are waiting or running, and inFlight the workers that are running one, so a
+	// function gets another worker while every worker it has is busy.
+	workerLimit := emulatorWorkerLimit()
+	pending := map[string]int{}
+	inFlight := map[string]bool{}
+
+	finishInvocation := func(workerID string) {
+		if !inFlight[workerID] {
+			return
+		}
+		delete(inFlight, workerID)
+		queue := queueKey(workerID)
+		if pending[queue] > 0 {
+			pending[queue]--
+		}
+	}
+
+	startExtraWorker := func(queue string) {
+		functionID := ""
+		running := 0
+		for workerID, info := range workers {
+			if queueKey(workerID) == queue {
+				running++
+				functionID = info.FunctionID
+			}
+		}
+		if functionID == "" || !wantsExtraWorker(pending[queue], running, workerLimit) {
+			return
+		}
+		workerID := extraWorkerID(queue, func(candidate string) bool {
+			_, taken := workers[candidate]
+			return taken
+		})
+		log.Info("starting extra worker", "workerID", workerID, "functionID", functionID, "pending", pending[queue])
+		workerEnv[workerID] = workerEnv[queue]
+		startWorker(functionID, workerID)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -370,11 +409,16 @@ func function(ctx context.Context, input input) {
 					writer.Close()
 				}
 				ch <- msg.Body
+				if input.emulator {
+					pending[msg.Source]++
+					startExtraWorker(msg.Source)
+				}
 				continue
 			}
 
 		case info := <-workerShutdownChan:
 			log.Info("worker died", "workerID", info.WorkerID)
+			finishInvocation(info.WorkerID)
 			existing, ok := workers[info.WorkerID]
 			if !ok {
 				continue
@@ -383,7 +427,10 @@ func function(ctx context.Context, input input) {
 			if existing == info {
 				log.Info("deleting worker", "workerID", info.WorkerID)
 				delete(workers, info.WorkerID)
-				delete(nextChan, info.WorkerID)
+				// On AWS Emulator the queue is shared with the function's other workers, which keep reading it.
+				if !input.emulator {
+					delete(nextChan, info.WorkerID)
+				}
 			}
 			break
 		case unknown := <-evts:
@@ -394,6 +441,14 @@ func function(ctx context.Context, input input) {
 					continue
 				}
 				info.CurrentRequestID = evt.RequestID
+				inFlight[evt.WorkerID] = true
+			case *FunctionResponseEvent:
+				finishInvocation(evt.WorkerID)
+			case *FunctionErrorEvent:
+				// An init error carries no request: no invocation ended.
+				if evt.RequestID != "" {
+					finishInvocation(evt.WorkerID)
+				}
 			case *project.CompleteEvent:
 				if evt.Old {
 					continue
