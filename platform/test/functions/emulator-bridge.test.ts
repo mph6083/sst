@@ -25,6 +25,9 @@ const PAST_THE_RUN_LIMIT_MS = 31_000;
 const START_TIME = new Date("2026-01-01T00:00:00Z");
 const MESSAGE_RESPONSE = 3;
 const MESSAGE_ERROR = 4;
+const SQS_BATCH_BYTE_LIMIT = 1024 * 1024;
+const SQS_BATCH_ENTRY_LIMIT = 10;
+const LARGE_EVENT_BODY_BYTES = 3_000_000;
 
 const sentCommands: SentCommand[] = [];
 /** The response rows the CLI has written for the request; empty while the worker is still running. */
@@ -197,6 +200,30 @@ describe("handler", () => {
 
     await invocation;
     expect(readQueuedWorkerDeadline()).toBe(START_TIME.getTime() + EMULATOR_RUN_LIMIT_MS);
+  });
+
+  it("queues an event of several megabytes in batches SQS accepts, in order", async () => {
+    bridgeTable = toResponseRows(MESSAGE_RESPONSE, JSON.stringify({ statusCode: 200 }));
+    const largeEvent = { ...HTTP_EVENT, body: "x".repeat(LARGE_EVENT_BODY_BYTES) };
+
+    await stub.handler(largeEvent, createContext());
+
+    const queuedBatches = sentCommands
+      .filter((command) => command.operation === "SendMessageBatch")
+      .map((command) => command.input.Entries as { MessageBody: string }[]);
+    const batchByteCounts = queuedBatches.map((entries) =>
+      entries.reduce((byteCount, entry) => byteCount + Buffer.byteLength(entry.MessageBody, "utf8"), 0),
+    );
+    expect(Math.max(...batchByteCounts)).toBeLessThanOrEqual(SQS_BATCH_BYTE_LIMIT);
+    expect(Math.max(...queuedBatches.map((entries) => entries.length))).toBeLessThanOrEqual(SQS_BATCH_ENTRY_LIMIT);
+
+    const invocationPackets = queuedBatches
+      .flat()
+      .map((entry) => JSON.parse(entry.MessageBody) as { id: string; index: number; data: string })
+      .filter((packet) => packet.id === "next-request-1");
+    expect(invocationPackets.map((packet) => packet.index)).toEqual(invocationPackets.map((_packet, position) => position));
+    const invocationText = invocationPackets.map((packet) => Buffer.from(packet.data, "base64").toString("utf8")).join("");
+    expect(invocationText.endsWith(JSON.stringify(largeEvent))).toBe(true);
   });
 
   it("returns the worker's answer to a background invocation that ends inside the run limit", async () => {

@@ -22,6 +22,11 @@ const MESSAGE_ERROR = 4;
 const CHUNK_BYTES = 128 * 1024;
 const SQS_BATCH_LIMIT = 10;
 /**
+ * SQS refuses a batch whose message bodies add up to more than 1 MiB, and ten packets of
+ * CHUNK_BYTES are more than that once encoded. The budget leaves room under the limit.
+ */
+const SQS_BATCH_BYTES = 900 * 1024;
+/**
  * The wait between checks for the response starts here and grows by POLL_GROWTH after each check.
  * The emulator allows one invocation 256 AWS SDK calls, so a fixed interval would run out a few
  * seconds in. Growing by 5% covers a 15 minute timeout in about 155 checks, and the wait added to
@@ -96,15 +101,36 @@ function toPackets(type, source, id, payload) {
   return packets;
 }
 
+/** Splits packets, in order, into batches SQS accepts: by count and by the size of their bodies. */
+function toBatches(packets) {
+  const batches = [];
+  let batch = [];
+  let batchBytes = 0;
+  for (const packet of packets) {
+    const body = JSON.stringify(packet);
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+    if (batch.length === SQS_BATCH_LIMIT || (batch.length > 0 && batchBytes + bodyBytes > SQS_BATCH_BYTES)) {
+      batches.push(batch);
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push({ packet, body });
+    batchBytes += bodyBytes;
+  }
+  if (batch.length > 0) {
+    batches.push(batch);
+  }
+  return batches;
+}
+
 async function sendPackets(queueUrl, workerID, packets) {
-  for (let offset = 0; offset < packets.length; offset += SQS_BATCH_LIMIT) {
-    const batch = packets.slice(offset, offset + SQS_BATCH_LIMIT);
+  for (const batch of toBatches(packets)) {
     const result = await sqs.send(
       new SendMessageBatchCommand({
         QueueUrl: queueUrl,
-        Entries: batch.map((packet, position) => ({
+        Entries: batch.map(({ packet, body }, position) => ({
           Id: String(position),
-          MessageBody: JSON.stringify(packet),
+          MessageBody: body,
           MessageGroupId: workerID,
           MessageDeduplicationId: `${packet.id}-${packet.index}`,
         })),
