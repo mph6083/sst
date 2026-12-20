@@ -72,7 +72,7 @@ func CmdMosaic(c *cli.Cli) error {
 		var last *dev.EnvResponse
 		processExited := make(chan bool)
 		timeout := time.Minute * 50
-		timer := time.NewTimer(timeout)
+		timer := newCredentialRefreshTimer(timeout, flag.SST_AWS_EMULATOR)
 		defer timer.Stop()
 
 		for {

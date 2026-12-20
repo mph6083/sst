@@ -17,6 +17,7 @@ type BridgeStub = {
   handler: (event: unknown, context: LambdaContext) => Promise<unknown>;
   isBackgroundInvocation: (event: unknown, environment: Record<string, string | undefined>) => boolean;
   getWorkerDeadlineMs: (context: LambdaContext, startedAt: number, isBackground: boolean) => number;
+  toRuntimeResponse: (event: unknown, context: LambdaContext, startedAt: number, isBackground: boolean) => string;
 };
 
 const FUNCTION_TIMEOUT_MS = 900_000;
@@ -180,6 +181,18 @@ describe("getWorkerDeadlineMs", () => {
 
   it("gives a background invocation the function's own timeout", () => {
     expect(stub.getWorkerDeadlineMs(createContext(), Date.now(), true)).toBe(Date.now() + FUNCTION_TIMEOUT_MS);
+  });
+});
+
+describe("toRuntimeResponse", () => {
+  it("tells the CLI a background invocation's timeout, so its clock starts when a worker takes it", () => {
+    const runtimeResponse = stub.toRuntimeResponse(QUEUE_EVENT, createContext(), Date.now(), true);
+    expect(runtimeResponse).toContain(`\r\nSst-Background-Timeout-Ms: ${FUNCTION_TIMEOUT_MS}\r\n`);
+  });
+
+  it("sends no timeout with an invocation someone waits on, which keeps the stub's deadline", () => {
+    const runtimeResponse = stub.toRuntimeResponse({ rawPath: "/" }, createContext(), Date.now(), false);
+    expect(runtimeResponse).not.toContain("Sst-Background-Timeout-Ms");
   });
 });
 

@@ -89,13 +89,14 @@ try {
   process.exit(1);
 }
 
+// On AWS Emulator the CLI keeps an idle worker for longer and ends it itself, so it sets this
+// worker's own exit past its limit.
+const idleExitMs = Number(process.env.SST_WORKER_IDLE_EXIT_MS) || 1000 * 60 * 1;
+
 while (true) {
-  const timeout = setTimeout(
-    () => {
-      process.exit(0);
-    },
-    1000 * 60 * 1,
-  );
+  const timeout = setTimeout(() => {
+    process.exit(0);
+  }, idleExitMs);
 
   try {
     // The header says this worker exits on 410: on AWS Emulator the CLI ends an idle worker that

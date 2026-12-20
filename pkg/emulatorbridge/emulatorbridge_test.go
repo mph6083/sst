@@ -40,3 +40,22 @@ func TestWorkerFromChannelReturnsTheWorkerSegment(t *testing.T) {
 		t.Fatalf("unexpected worker %q", worker)
 	}
 }
+
+func TestSourcesOfNamesEachWorkerOnceInOrderOfAppearance(t *testing.T) {
+	bodies := []string{
+		`{"type":0,"source":"second-function","id":"init-1","index":0}`,
+		`{"type":2,"source":"second-function","id":"next-1","index":0}`,
+		`{"type":0,"source":"first-function","id":"init-2","index":0}`,
+	}
+	got := sourcesOf(bodies)
+	if len(got) != 2 || got[0] != "second-function" || got[1] != "first-function" {
+		t.Errorf("sourcesOf = %v, want [second-function first-function]", got)
+	}
+}
+
+func TestSourcesOfSkipsPacketsItCannotRead(t *testing.T) {
+	got := sourcesOf([]string{"not json", `{"type":0,"id":"init-1"}`, `{"source":"my-function"}`})
+	if len(got) != 1 || got[0] != "my-function" {
+		t.Errorf("sourcesOf = %v, want [my-function]", got)
+	}
+}

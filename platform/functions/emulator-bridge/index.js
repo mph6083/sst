@@ -188,6 +188,11 @@ function toRuntimeResponse(event, context, startedAt, isBackground) {
     `Lambda-Runtime-Deadline-Ms: ${getWorkerDeadlineMs(context, startedAt, isBackground)}`,
     `Lambda-Runtime-Invoked-Function-Arn: ${context.invokedFunctionArn}`,
   ];
+  if (isBackground) {
+    // The CLI starts this clock when a worker takes the invocation, so the time a worker needs to
+    // start is not taken out of the function's own time.
+    headers.push(`Sst-Background-Timeout-Ms: ${context.getRemainingTimeInMillis()}`);
+  }
   if (process.env._X_AMZN_TRACE_ID) {
     headers.push(`Lambda-Runtime-Trace-Id: ${process.env._X_AMZN_TRACE_ID}`);
   }
@@ -296,3 +301,4 @@ exports.handler = async (event, context) => {
 /** Exported for tests; the Lambda runtime only uses `handler`. */
 exports.isBackgroundInvocation = isBackgroundInvocation;
 exports.getWorkerDeadlineMs = getWorkerDeadlineMs;
+exports.toRuntimeResponse = toRuntimeResponse;

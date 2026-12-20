@@ -85,6 +85,7 @@ func function(ctx context.Context, input input) {
 	workers := map[string]*WorkerInfo{}
 	evts := bus.Subscribe(&watcher.FileChangedEvent{}, &project.CompleteEvent{}, &runtime.BuildInput{}, &FunctionInvokedEvent{}, &FunctionResponseEvent{}, &FunctionErrorEvent{})
 	go fileLogger(input.project)
+	warmWorkers := newWaitingWorkers(emulatorWarmWorkerLimit())
 
 	input.server.Mux.HandleFunc(`/lambda/{workerID}/2018-06-01/runtime/invocation/next`, func(w http.ResponseWriter, r *http.Request) {
 		log.Info("got next request", "workerID", r.PathValue("workerID"))
@@ -94,28 +95,46 @@ func function(ctx context.Context, input input) {
 		// the same instant. On AWS Emulator the CLI, which hands the invocations out, tells an idle
 		// worker to exit instead, before the worker's own timer runs out.
 		var idle <-chan time.Time
+		var evicted <-chan struct{}
 		if input.emulator && r.Header.Get(workerIdleExitHeader) != "" {
-			timer := time.NewTimer(emulatorWorkerIdleLimit)
+			timer := time.NewTimer(emulatorWorkerIdleLimit(workerID))
 			defer timer.Stop()
 			idle = timer.C
+			waiting := warmWorkers.add(workerID)
+			defer warmWorkers.remove(waiting)
+			evicted = waiting.evict
 		}
 		var reader io.Reader
+		// An invocation queued in the instant the worker is told to exit is handed over instead.
+		endIdleWorker := func(reason string) bool {
+			select {
+			case reader = <-ch:
+				return false
+			default:
+				log.Info("worker idle, telling it to exit", "workerID", workerID, "reason", reason)
+				w.WriteHeader(http.StatusGone)
+				return true
+			}
+		}
 		select {
 		case <-r.Context().Done():
 			log.Info("worker disconnected", "workerID", workerID)
 			return
 		case <-idle:
-			select {
-			case reader = <-ch:
-			default:
-				log.Info("worker idle, telling it to exit", "workerID", workerID)
-				w.WriteHeader(http.StatusGone)
+			if endIdleWorker("idle limit") {
+				return
+			}
+		case <-evicted:
+			if endIdleWorker("more workers wait than may stay warm") {
 				return
 			}
 		case reader = <-ch:
 		}
 		log.Info("worker got next request", "workerID", workerID)
 		resp, _ := http.ReadResponse(bufio.NewReader(reader), r)
+		if input.emulator {
+			startBackgroundDeadline(resp.Header, time.Now())
+		}
 		requestID := resp.Header.Get("lambda-runtime-aws-request-id")
 		for key, values := range resp.Header {
 			for _, value := range values {
@@ -394,6 +413,7 @@ func function(ctx context.Context, input input) {
 				workerEnv[workerID] = init.Environment
 				if input.emulator {
 					workerEnv[workerID] = append(workerEnv[workerID], emulatorWorkerEnv(ctx, input.config)...)
+					workerEnv[workerID] = append(workerEnv[workerID], workerIdleExitSetting(workerID))
 				}
 				if ok := startWorker(init.FunctionID, workerID); !ok {
 					result, err := http.Post("http://"+server+workerID+"/runtime/init/error", "application/json", strings.NewReader(`{"errorMessage":"Function failed to build"}`))

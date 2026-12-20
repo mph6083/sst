@@ -177,9 +177,20 @@ func (t *Transport) Subscribe(ctx context.Context, channel string) (chan string,
 			if len(received.Messages) == 0 {
 				continue
 			}
+			// The ping says the CLI is alive. It goes out as soon as a stub's packets arrive, because
+			// the function's first build can take longer than a stub waits for it.
+			bodies := []string{}
+			for _, message := range received.Messages {
+				bodies = append(bodies, aws.ToString(message.Body))
+			}
+			for _, workerID := range sourcesOf(bodies) {
+				if err := t.ping(ctx, workerID); err != nil {
+					slog.Error("live ping failed", "workerID", workerID, "err", err)
+				}
+			}
 			entries := []sqstypes.DeleteMessageBatchRequestEntry{}
 			for index, message := range received.Messages {
-				out <- aws.ToString(message.Body)
+				out <- bodies[index]
 				entries = append(entries, sqstypes.DeleteMessageBatchRequestEntry{
 					Id:            aws.String(strconv.Itoa(index)),
 					ReceiptHandle: message.ReceiptHandle,
@@ -221,16 +232,7 @@ func (t *Transport) Publish(ctx context.Context, channel string, event interface
 	expiresAt := strconv.FormatInt(time.Now().Add(packetRetention).Unix(), 10)
 
 	if decoded.Type == messagePing {
-		_, err := t.dynamo.PutItem(ctx, &dynamodb.PutItemInput{
-			TableName: aws.String(t.names.Table),
-			Item: map[string]ddbtypes.AttributeValue{
-				"id":        &ddbtypes.AttributeValueMemberS{Value: "ping:" + workerFromChannel(channel)},
-				"idx":       &ddbtypes.AttributeValueMemberN{Value: "0"},
-				"at":        &ddbtypes.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().UnixMilli(), 10)},
-				"expiresAt": &ddbtypes.AttributeValueMemberN{Value: expiresAt},
-			},
-		})
-		return err
+		return t.ping(ctx, workerFromChannel(channel))
 	}
 	if decoded.Type != messageResponse && decoded.Type != messageError {
 		return nil
@@ -247,6 +249,36 @@ func (t *Transport) Publish(ctx context.Context, channel string, event interface
 		},
 	})
 	return err
+}
+
+// ping stores the one row per worker that tells its stub the CLI is alive.
+func (t *Transport) ping(ctx context.Context, workerID string) error {
+	now := time.Now()
+	_, err := t.dynamo.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(t.names.Table),
+		Item: map[string]ddbtypes.AttributeValue{
+			"id":        &ddbtypes.AttributeValueMemberS{Value: "ping:" + workerID},
+			"idx":       &ddbtypes.AttributeValueMemberN{Value: "0"},
+			"at":        &ddbtypes.AttributeValueMemberN{Value: strconv.FormatInt(now.UnixMilli(), 10)},
+			"expiresAt": &ddbtypes.AttributeValueMemberN{Value: strconv.FormatInt(now.Add(packetRetention).Unix(), 10)},
+		},
+	})
+	return err
+}
+
+// sourcesOf returns the workers whose stubs sent the packets, each once, in order of appearance.
+func sourcesOf(bodies []string) []string {
+	sources := []string{}
+	seen := map[string]bool{}
+	for _, body := range bodies {
+		var decoded packet
+		if err := json.Unmarshal([]byte(body), &decoded); err != nil || decoded.Source == "" || seen[decoded.Source] {
+			continue
+		}
+		seen[decoded.Source] = true
+		sources = append(sources, decoded.Source)
+	}
+	return sources
 }
 
 // workerFromChannel extracts the worker id from a "<prefix>/<workerID>/in" channel.
