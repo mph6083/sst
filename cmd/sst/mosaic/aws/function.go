@@ -239,13 +239,8 @@ func function(ctx context.Context, input input) {
 	builds := map[string]*runtime.BuildOutput{}
 	targets := map[string]*runtime.BuildInput{}
 
-	getBuildOutput := func(functionID string) *runtime.BuildOutput {
-		build := builds[functionID]
-		if build != nil {
-			return build
-		}
-		target, _ := targets[functionID]
-		build, err := input.project.Runtime.Build(ctx, target)
+	// recordBuild reports a finished build and keeps it when it has no errors.
+	recordBuild := func(functionID string, build *runtime.BuildOutput, err error) *runtime.BuildOutput {
 		if err == nil {
 			bus.Publish(&FunctionBuildEvent{
 				FunctionID: functionID,
@@ -265,11 +260,17 @@ func function(ctx context.Context, input input) {
 		return build
 	}
 
-	startWorker := func(functionID string, workerID string) bool {
-		build := getBuildOutput(functionID)
-		if build == nil {
-			return false
+	getBuildOutput := func(functionID string) *runtime.BuildOutput {
+		build := builds[functionID]
+		if build != nil {
+			return build
 		}
+		target, _ := targets[functionID]
+		build, err := input.project.Runtime.Build(ctx, target)
+		return recordBuild(functionID, build, err)
+	}
+
+	runWorker := func(functionID string, workerID string, build *runtime.BuildOutput) bool {
 		target, ok := targets[functionID]
 		if !ok {
 			return false
@@ -319,12 +320,22 @@ func function(ctx context.Context, input input) {
 		return true
 	}
 
+	startWorker := func(functionID string, workerID string) bool {
+		build := getBuildOutput(functionID)
+		if build == nil {
+			return false
+		}
+		return runWorker(functionID, workerID, build)
+	}
+
 	restartOrDeferWorker := func(workerID string, info *WorkerInfo) {
 		target, ok := targets[info.FunctionID]
 		if !ok {
 			return
 		}
-		if input.project.Runtime.ShouldRunEagerly(target.Runtime) {
+		// On AWS Emulator a function is built again by its next invocation. Building every function
+		// here would hold up the invocations of all of them for as long as the builds take.
+		if !input.emulator && input.project.Runtime.ShouldRunEagerly(target.Runtime) {
 			startWorker(info.FunctionID, workerID)
 		} else {
 			log.Info("lazy startup: deferring worker restart until invoked", "workerID", workerID, "functionID", info.FunctionID)
@@ -350,6 +361,80 @@ func function(ctx context.Context, input input) {
 		}
 	}
 
+	// writeInvocationError answers an invocation's stub with an error its worker never sent.
+	writeInvocationError := func(queue string, requestID string, message string) {
+		writer := input.client.NewWriter(bridge.MessageError, input.prefix+"/"+queue+"/in")
+		writer.SetID(requestID)
+		json.NewEncoder(writer).Encode(map[string]string{"errorType": "Error", "errorMessage": message})
+		writer.Close()
+	}
+
+	// failWaitingInvocations answers every invocation that waits for a worker of a queue with an error.
+	failWaitingInvocations := func(queue string, message string) {
+		for {
+			select {
+			case reader := <-nextChan[queue]:
+				invocation, err := http.ReadResponse(bufio.NewReader(reader), nil)
+				if err != nil {
+					continue
+				}
+				writeInvocationError(queue, invocation.Header.Get("lambda-runtime-aws-request-id"), message)
+				if pending[queue] > 0 {
+					pending[queue]--
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	// stopWorkerForNewCode stops a worker whose function is about to be built again. The invocation
+	// it was running ends with it, so its stub is told instead of left to wait for an answer.
+	stopWorkerForNewCode := func(info *WorkerInfo) {
+		if input.emulator && inFlight[info.WorkerID] && info.CurrentRequestID != "" {
+			writeInvocationError(queueKey(info.WorkerID), info.CurrentRequestID, stoppedForNewCodeMessage)
+		}
+		info.Worker.Stop()
+	}
+
+	// On AWS Emulator a function is built away from this loop, which also hands every function its
+	// invocations: one function's build of several seconds would hold up all the others.
+	// awaitingBuild lists, per function being built, the workers to start when the build ends, and
+	// changedDuringBuild the files that changed meanwhile, which may make the build out of date. A
+	// deploy that completes meanwhile makes it out of date whatever changed.
+	type buildResult struct {
+		functionID string
+		build      *runtime.BuildOutput
+		err        error
+	}
+	buildResults := make(chan buildResult, 1000)
+	awaitingBuild := map[string][]string{}
+	changedDuringBuild := map[string][]string{}
+	deployedDuringBuild := map[string]bool{}
+
+	startWorkerWhenBuilt := func(functionID string, workerID string) {
+		if build := builds[functionID]; build != nil {
+			if !runWorker(functionID, workerID, build) {
+				failWaitingInvocations(queueKey(workerID), failedToStartMessage)
+			}
+			return
+		}
+		waiting, isBuilding := awaitingBuild[functionID]
+		awaitingBuild[functionID] = appendOnce(waiting, workerID)
+		if isBuilding {
+			return
+		}
+		target, ok := targets[functionID]
+		if !ok {
+			delete(awaitingBuild, functionID)
+			return
+		}
+		go func() {
+			build, err := input.project.Runtime.Build(ctx, target)
+			buildResults <- buildResult{functionID: functionID, build: build, err: err}
+		}()
+	}
+
 	startExtraWorker := func(queue string) {
 		functionID := ""
 		running := 0
@@ -368,7 +453,7 @@ func function(ctx context.Context, input input) {
 		})
 		log.Info("starting extra worker", "workerID", workerID, "functionID", functionID, "pending", pending[queue])
 		workerEnv[workerID] = workerEnv[queue]
-		startWorker(functionID, workerID)
+		startWorkerWhenBuilt(functionID, workerID)
 	}
 
 	// An invocation can be queued in the instant a function's last worker exits. Nothing else starts
@@ -383,13 +468,55 @@ func function(ctx context.Context, input input) {
 			return
 		}
 		log.Info("starting worker for waiting invocations", "workerID", queue, "functionID", functionID, "waiting", len(nextChan[queue]))
-		startWorker(functionID, queue)
+		startWorkerWhenBuilt(functionID, queue)
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case result := <-buildResults:
+			workerIDs := awaitingBuild[result.functionID]
+			changedFiles := changedDuringBuild[result.functionID]
+			delete(awaitingBuild, result.functionID)
+			delete(changedDuringBuild, result.functionID)
+			build := recordBuild(result.functionID, result.build, result.err)
+			isOutOfDate := deployedDuringBuild[result.functionID]
+			delete(deployedDuringBuild, result.functionID)
+			if target, ok := targets[result.functionID]; ok && build != nil {
+				for _, file := range changedFiles {
+					if input.project.Runtime.ShouldRebuild(target.Runtime, result.functionID, file) {
+						isOutOfDate = true
+						break
+					}
+				}
+			}
+			if isOutOfDate {
+				log.Info("code or app changed during the build, building again", "functionID", result.functionID)
+				delete(builds, result.functionID)
+				for _, workerID := range workerIDs {
+					startWorkerWhenBuilt(result.functionID, workerID)
+				}
+				continue
+			}
+			for _, workerID := range workerIDs {
+				if _, isRunning := workers[workerID]; isRunning {
+					continue
+				}
+				queue := queueKey(workerID)
+				if build == nil {
+					failWaitingInvocations(queue, failedToBuildMessage)
+					continue
+				}
+				if !runWorker(result.functionID, workerID, build) {
+					failWaitingInvocations(queue, failedToStartMessage)
+					continue
+				}
+				// Invocations that arrived during the build wait in the queue with one worker to take them.
+				for extra := firstExtraWorker; extra <= workerLimit; extra++ {
+					startExtraWorker(queue)
+				}
+			}
 		case msg := <-input.msg:
 			switch msg.Type {
 			case bridge.MessageInit:
@@ -415,7 +542,9 @@ func function(ctx context.Context, input input) {
 					workerEnv[workerID] = append(workerEnv[workerID], emulatorWorkerEnv(ctx, input.config)...)
 					workerEnv[workerID] = append(workerEnv[workerID], workerIdleExitSetting(workerID))
 				}
-				if ok := startWorker(init.FunctionID, workerID); !ok {
+				if input.emulator {
+					startWorkerWhenBuilt(init.FunctionID, workerID)
+				} else if ok := startWorker(init.FunctionID, workerID); !ok {
 					result, err := http.Post("http://"+server+workerID+"/runtime/init/error", "application/json", strings.NewReader(`{"errorMessage":"Function failed to build"}`))
 					if err != nil {
 						continue
@@ -507,9 +636,12 @@ func function(ctx context.Context, input input) {
 					continue
 				}
 				for _, info := range workers {
-					info.Worker.Stop()
+					stopWorkerForNewCode(info)
 				}
 				builds = map[string]*runtime.BuildOutput{}
+				for functionID := range awaitingBuild {
+					deployedDuringBuild[functionID] = true
+				}
 				for workerID, info := range workers {
 					restartOrDeferWorker(workerID, info)
 				}
@@ -517,6 +649,9 @@ func function(ctx context.Context, input input) {
 				targets[evt.FunctionID] = evt
 			case *watcher.FileChangedEvent:
 				log.Info("checking if code needs to be rebuilt", "file", evt.Path)
+				for functionID := range awaitingBuild {
+					changedDuringBuild[functionID] = appendOnce(changedDuringBuild[functionID], evt.Path)
+				}
 				toBuild := map[string]bool{}
 
 				for functionID := range builds {
@@ -528,7 +663,7 @@ func function(ctx context.Context, input input) {
 						for _, worker := range workers {
 							if worker.FunctionID == functionID {
 								log.Info("stopping", "workerID", worker.WorkerID, "functionID", worker.FunctionID)
-								worker.Worker.Stop()
+								stopWorkerForNewCode(worker)
 							}
 						}
 						delete(builds, functionID)
@@ -536,10 +671,13 @@ func function(ctx context.Context, input input) {
 					}
 				}
 
-				for functionID := range toBuild {
-					output := getBuildOutput(functionID)
-					if output == nil {
-						delete(toBuild, functionID)
+				// On AWS Emulator the function is built again by its next invocation.
+				if !input.emulator {
+					for functionID := range toBuild {
+						output := getBuildOutput(functionID)
+						if output == nil {
+							delete(toBuild, functionID)
+						}
 					}
 				}
 

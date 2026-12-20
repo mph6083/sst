@@ -128,6 +128,13 @@ func TestAWorkerThatTookAnInvocationNoLongerCountsAsWaiting(t *testing.T) {
 	}
 }
 
+func TestAppendOnceKeepsAValueTheListAlreadyHolds(t *testing.T) {
+	values := appendOnce(appendOnce(appendOnce(nil, "first"), "second"), "first")
+	if len(values) != 2 || values[0] != "first" || values[1] != "second" {
+		t.Errorf("appendOnce = %v, want [first second]", values)
+	}
+}
+
 func TestEmulatorWarmWorkerLimit(t *testing.T) {
 	cases := map[string]int{"": defaultEmulatorWarmWorkerLimit, "8": 8, "0": defaultEmulatorWarmWorkerLimit, "lots": defaultEmulatorWarmWorkerLimit}
 	for value, want := range cases {

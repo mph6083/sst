@@ -50,6 +50,12 @@ const (
 	// takes the invocation, not from the moment the emulator started it, so the time a worker takes
 	// to start is not taken out of the function's own time.
 	backgroundTimeoutHeader = "Sst-Background-Timeout-Ms"
+	// stoppedForNewCodeMessage is the error of an invocation whose worker was stopped under it.
+	stoppedForNewCodeMessage = "sst dev stopped this invocation: the function's code or the app changed while it ran"
+	// failedToBuildMessage is the error of an invocation whose function could not be built.
+	failedToBuildMessage = "Function failed to build"
+	// failedToStartMessage is the error of an invocation whose worker could not be started.
+	failedToStartMessage = "sst dev could not start a worker for the function"
 	// deadlineHeader is the Lambda runtime API header that tells a worker when its invocation ends.
 	deadlineHeader = "Lambda-Runtime-Deadline-Ms"
 )
@@ -76,6 +82,16 @@ func extraWorkerID(queue string, isTaken func(workerID string) bool) string {
 // running than there are workers, and the limit allows one more.
 func wantsExtraWorker(pending int, running int, limit int) bool {
 	return pending > running && running < limit
+}
+
+// appendOnce adds a value to a list that does not hold it yet.
+func appendOnce(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
 }
 
 // positiveIntEnv returns an environment variable as a whole number above zero, or the fallback.
