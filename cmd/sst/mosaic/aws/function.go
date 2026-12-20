@@ -90,33 +90,51 @@ func function(ctx context.Context, input input) {
 		log.Info("got next request", "workerID", r.PathValue("workerID"))
 		workerID := r.PathValue("workerID")
 		ch := nextChan[queueKey(workerID)]
+		// A worker that exits on its own idle timer can take with it the invocation it was handed in
+		// the same instant. On AWS Emulator the CLI, which hands the invocations out, tells an idle
+		// worker to exit instead, before the worker's own timer runs out.
+		var idle <-chan time.Time
+		if input.emulator && r.Header.Get(workerIdleExitHeader) != "" {
+			timer := time.NewTimer(emulatorWorkerIdleLimit)
+			defer timer.Stop()
+			idle = timer.C
+		}
+		var reader io.Reader
 		select {
 		case <-r.Context().Done():
 			log.Info("worker disconnected", "workerID", workerID)
 			return
-		case reader := <-ch:
-			log.Info("worker got next request", "workerID", workerID)
-			resp, _ := http.ReadResponse(bufio.NewReader(reader), r)
-			requestID := resp.Header.Get("lambda-runtime-aws-request-id")
-			for key, values := range resp.Header {
-				for _, value := range values {
-					w.Header().Add(key, value)
-				}
+		case <-idle:
+			select {
+			case reader = <-ch:
+			default:
+				log.Info("worker idle, telling it to exit", "workerID", workerID)
+				w.WriteHeader(http.StatusGone)
+				return
 			}
-			w.WriteHeader(resp.StatusCode)
+		case reader = <-ch:
+		}
+		log.Info("worker got next request", "workerID", workerID)
+		resp, _ := http.ReadResponse(bufio.NewReader(reader), r)
+		requestID := resp.Header.Get("lambda-runtime-aws-request-id")
+		for key, values := range resp.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
 
-			var buf bytes.Buffer
-			tee := io.TeeReader(resp.Body, &buf)
-			io.Copy(w, tee)
-			workerInfo, ok := workers[workerID]
-			if ok {
-				bus.Publish(&FunctionInvokedEvent{
-					FunctionID: workerInfo.FunctionID,
-					WorkerID:   workerID,
-					RequestID:  requestID,
-					Input:      buf.Bytes(),
-				})
-			}
+		var buf bytes.Buffer
+		tee := io.TeeReader(resp.Body, &buf)
+		io.Copy(w, tee)
+		workerInfo, ok := workers[workerID]
+		if ok {
+			bus.Publish(&FunctionInvokedEvent{
+				FunctionID: workerInfo.FunctionID,
+				WorkerID:   workerID,
+				RequestID:  requestID,
+				Input:      buf.Bytes(),
+			})
 		}
 	})
 
@@ -334,6 +352,21 @@ func function(ctx context.Context, input input) {
 		startWorker(functionID, workerID)
 	}
 
+	// An invocation can be queued in the instant a function's last worker exits. Nothing else starts
+	// a worker before the function's next invocation, so the waiting one would sit until then.
+	startWorkerForWaitingInvocations := func(queue string, functionID string) {
+		for workerID := range workers {
+			if queueKey(workerID) == queue {
+				return
+			}
+		}
+		if len(nextChan[queue]) == 0 {
+			return
+		}
+		log.Info("starting worker for waiting invocations", "workerID", queue, "functionID", functionID, "waiting", len(nextChan[queue]))
+		startWorker(functionID, queue)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -420,17 +453,17 @@ func function(ctx context.Context, input input) {
 			log.Info("worker died", "workerID", info.WorkerID)
 			finishInvocation(info.WorkerID)
 			existing, ok := workers[info.WorkerID]
-			if !ok {
-				continue
-			}
 			// only delete if a new worker hasn't already been started
-			if existing == info {
+			if ok && existing == info {
 				log.Info("deleting worker", "workerID", info.WorkerID)
 				delete(workers, info.WorkerID)
 				// On AWS Emulator the queue is shared with the function's other workers, which keep reading it.
 				if !input.emulator {
 					delete(nextChan, info.WorkerID)
 				}
+			}
+			if input.emulator {
+				startWorkerForWaitingInvocations(queueKey(info.WorkerID), info.FunctionID)
 			}
 			break
 		case unknown := <-evts:

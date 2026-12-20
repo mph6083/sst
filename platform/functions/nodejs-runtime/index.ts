@@ -98,10 +98,16 @@ while (true) {
   );
 
   try {
+    // The header says this worker exits on 410: on AWS Emulator the CLI ends an idle worker that
+    // way, so the timer above cannot fire in the instant an invocation is handed over.
     const result = await fetch(
       AWS_LAMBDA_RUNTIME_API + `/runtime/invocation/next`,
+      { headers: { "sst-worker-idle-exit": "true" } },
     );
     clearTimeout(timeout);
+    if (result.status === 410) {
+      process.exit(0);
+    }
     context = {
       awsRequestId: result.headers.get("lambda-runtime-aws-request-id") || "",
       invokedFunctionArn:

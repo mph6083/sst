@@ -1,6 +1,9 @@
 package aws
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestQueueKey(t *testing.T) {
 	cases := map[string]string{
@@ -63,5 +66,12 @@ func TestEmulatorWorkerLimit(t *testing.T) {
 		if got := emulatorWorkerLimit(); got != want {
 			t.Errorf("emulatorWorkerLimit with %q = %d, want %d", value, got, want)
 		}
+	}
+}
+
+func TestTheCliEndsAnIdleWorkerBeforeTheWorkersOwnOneMinuteExit(t *testing.T) {
+	nodeWorkerIdleExit := time.Minute
+	if emulatorWorkerIdleLimit >= nodeWorkerIdleExit {
+		t.Fatalf("idle limit %s must be under the node worker's own exit of %s", emulatorWorkerIdleLimit, nodeWorkerIdleExit)
 	}
 }

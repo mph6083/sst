@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // On AWS Emulator every invocation of a function names the same worker, so one local worker would
@@ -18,6 +19,12 @@ const (
 	defaultEmulatorWorkerLimit = 4
 	// emulatorWorkerLimitEnv overrides defaultEmulatorWorkerLimit. 1 runs a function's invocations one at a time.
 	emulatorWorkerLimitEnv = "SST_EMULATOR_FUNCTION_WORKERS"
+	// workerIdleExitHeader is sent by a worker that exits when the CLI answers its request for the
+	// next invocation with 410 Gone.
+	workerIdleExitHeader = "Sst-Worker-Idle-Exit"
+	// emulatorWorkerIdleLimit is how long a worker waits for an invocation before the CLI tells it to
+	// exit. It must stay under the node worker's own idle exit of one minute.
+	emulatorWorkerIdleLimit = 45 * time.Second
 )
 
 // queueKey returns the invocation queue a worker reads from. An extra worker reads the queue of the
