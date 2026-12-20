@@ -109,6 +109,11 @@ while (true) {
     if (result.status === 410) {
       process.exit(0);
     }
+    // On AWS Emulator the CLI ends a long wait itself, before fetch gives up on it, and the worker
+    // asks again.
+    if (result.status === 204) {
+      continue;
+    }
     context = {
       awsRequestId: result.headers.get("lambda-runtime-aws-request-id") || "",
       invokedFunctionArn:
@@ -161,7 +166,13 @@ while (true) {
     };
     request = await result.json();
   } catch (ex: any) {
-    if (ex.code === "UND_ERR_HEADERS_TIMEOUT") continue;
+    // A timer left running would end the worker later, in the middle of whatever it runs then.
+    clearTimeout(timeout);
+    if (
+      ex.code === "UND_ERR_HEADERS_TIMEOUT" ||
+      ex.cause?.code === "UND_ERR_HEADERS_TIMEOUT"
+    )
+      continue;
     await error(ex);
     continue;
   }

@@ -24,11 +24,15 @@ const (
 	// workerIdleExitHeader is sent by a worker that exits when the CLI answers its request for the
 	// next invocation with 410 Gone.
 	workerIdleExitHeader = "Sst-Worker-Idle-Exit"
+	// workerPollLimit is how long the CLI holds a worker's request for its next invocation before it
+	// tells the worker to ask again. Node's fetch gives up on a request that has had no answer for
+	// five minutes, and a request it gives up in the instant an invocation is handed over loses it.
+	workerPollLimit = 4 * time.Minute
 	// defaultEmulatorWorkerIdleLimit is how long a function's own worker waits for an invocation
 	// before the CLI tells it to exit. A new worker takes seconds to load a large bundle, which every
 	// first call after a pause would pay, so the worker is kept for as long as someone is likely to
 	// come back to the page that called it.
-	defaultEmulatorWorkerIdleLimit = 30 * time.Minute
+	defaultEmulatorWorkerIdleLimit = 15 * time.Minute
 	// emulatorWorkerIdleLimitEnv overrides defaultEmulatorWorkerIdleLimit, in seconds.
 	emulatorWorkerIdleLimitEnv = "SST_EMULATOR_WORKER_IDLE_SECONDS"
 	// emulatorExtraWorkerIdleLimit is how long an extra worker waits. Extra workers exist for a burst
@@ -36,12 +40,14 @@ const (
 	// schedules of the next minute, so an extra worker outlives a few quiet minutes: starting three
 	// of them for every burst costs more than keeping them.
 	emulatorExtraWorkerIdleLimit = 5 * time.Minute
-	// defaultEmulatorWarmWorkerLimit is how many workers may wait for an invocation at once. A worker
-	// holds its whole bundle in memory, so the number that wait is what bounds the memory live
-	// functions take. Past the limit the worker that has waited longest is told to exit.
-	defaultEmulatorWarmWorkerLimit = 24
-	// emulatorWarmWorkerLimitEnv overrides defaultEmulatorWarmWorkerLimit.
-	emulatorWarmWorkerLimitEnv = "SST_EMULATOR_WARM_WORKERS"
+	// defaultEmulatorLiveWorkerLimit is how many workers may be alive at once, over all functions. A
+	// worker holds its whole bundle in memory, about 0.6 GB idle and 1 GB under load for a 60 MB
+	// bundle, so this number is what bounds the memory live functions take. At the limit a function
+	// without a worker gets the place of the worker that has waited longest for an invocation, and
+	// when every worker is busy its invocation waits for one to finish.
+	defaultEmulatorLiveWorkerLimit = 20
+	// emulatorLiveWorkerLimitEnv overrides defaultEmulatorLiveWorkerLimit.
+	emulatorLiveWorkerLimitEnv = "SST_EMULATOR_MAX_WORKERS"
 	// workerIdleExitEnv tells a worker how long to wait before it exits on its own, in milliseconds.
 	// The CLI sets it past its own limit, so the worker's timer only runs out when the CLI is gone.
 	workerIdleExitEnv = "SST_WORKER_IDLE_EXIT_MS"
@@ -52,6 +58,12 @@ const (
 	// takes the invocation, not from the moment the emulator started it, so the time a worker takes
 	// to start is not taken out of the function's own time.
 	backgroundTimeoutHeader = "Sst-Background-Timeout-Ms"
+	// finishesOnOldCodeLine is logged with an invocation that was running when its function's code or
+	// the app changed.
+	finishesOnOldCodeLine = "sst dev: the code or the app changed while this invocation runs. It finishes on the code it started with, then its worker exits"
+	// retiringWorkerLimit is how long a worker may take to finish an invocation on old code before
+	// it is stopped: the longest a function may run on AWS Lambda.
+	retiringWorkerLimit = 15 * time.Minute
 	// stoppedForNewCodeMessage is the error of an invocation whose worker was stopped under it.
 	stoppedForNewCodeMessage = "sst dev stopped this invocation: the function's code or the app changed while it ran"
 	// failedToBuildMessage is the error of an invocation whose function could not be built.
@@ -121,43 +133,74 @@ func workerIdleExitSetting(queue string) string {
 	return workerIdleExitEnv + "=" + strconv.FormatInt(ownExit.Milliseconds(), 10)
 }
 
-// emulatorWarmWorkerLimit returns how many workers may wait for an invocation at once.
-func emulatorWarmWorkerLimit() int {
-	return positiveIntEnv(emulatorWarmWorkerLimitEnv, defaultEmulatorWarmWorkerLimit)
+// emulatorLiveWorkerLimit returns how many workers may be alive at once on AWS Emulator.
+func emulatorLiveWorkerLimit() int {
+	return positiveIntEnv(emulatorLiveWorkerLimitEnv, defaultEmulatorLiveWorkerLimit)
 }
 
-// waitingWorker is one worker that waits for an invocation. evict is closed when it must exit to
-// make room.
+// waitingWorker is one worker that waits for an invocation, since the time it finished its last
+// one. evict is closed when it must exit to make room for another function's worker.
 type waitingWorker struct {
 	workerID string
+	since    time.Time
 	evict    chan struct{}
 }
 
+// isEvicted reports whether the worker was told to exit to make room.
+func (w *waitingWorker) isEvicted() bool {
+	select {
+	case <-w.evict:
+		return true
+	default:
+		return false
+	}
+}
+
 // waitingWorkers lists the workers that wait for an invocation, the one that has waited longest
-// first, and keeps the list inside a limit.
+// first.
 type waitingWorkers struct {
 	mutex   sync.Mutex
-	limit   int
 	waiting []*waitingWorker
 }
 
-func newWaitingWorkers(limit int) *waitingWorkers {
-	return &waitingWorkers{limit: limit}
+func newWaitingWorkers() *waitingWorkers {
+	return &waitingWorkers{}
 }
 
-// add records a worker that starts to wait. When more wait than the limit allows, the ones that
-// have waited longest are told to exit.
-func (w *waitingWorkers) add(workerID string) *waitingWorker {
+// add records a worker that waits, idle since the given time. A worker asks again every few
+// minutes while it waits, so the time it went idle, not the time it asked, gives its place.
+func (w *waitingWorkers) add(workerID string, since time.Time) *waitingWorker {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
-	entry := &waitingWorker{workerID: workerID, evict: make(chan struct{})}
-	w.waiting = append(w.waiting, entry)
-	for len(w.waiting) > w.limit {
-		longestWaiting := w.waiting[0]
-		w.waiting = w.waiting[1:]
-		close(longestWaiting.evict)
+	entry := &waitingWorker{workerID: workerID, since: since, evict: make(chan struct{})}
+	position := len(w.waiting)
+	for index, candidate := range w.waiting {
+		if since.Before(candidate.since) {
+			position = index
+			break
+		}
 	}
+	w.waiting = append(w.waiting, nil)
+	copy(w.waiting[position+1:], w.waiting[position:])
+	w.waiting[position] = entry
 	return entry
+}
+
+// evictLongestWaiting tells the worker that has waited longest to exit and returns its id,
+// passing over the workers isSpared names. It reports false when no other worker waits: every one
+// is busy.
+func (w *waitingWorkers) evictLongestWaiting(isSpared func(workerID string) bool) (string, bool) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	for index, candidate := range w.waiting {
+		if isSpared(candidate.workerID) {
+			continue
+		}
+		w.waiting = append(w.waiting[:index], w.waiting[index+1:]...)
+		close(candidate.evict)
+		return candidate.workerID, true
+	}
+	return "", false
 }
 
 // remove drops a worker that no longer waits: it took an invocation, exited or disconnected.
@@ -170,6 +213,39 @@ func (w *waitingWorkers) remove(entry *waitingWorker) {
 			return
 		}
 	}
+}
+
+// idleWorkerAnswer is what the CLI answers a worker whose wait for an invocation ended without one.
+func idleWorkerAnswer(isAskedToPollAgain bool, isEvicted bool) int {
+	if isAskedToPollAgain && !isEvicted {
+		return http.StatusNoContent
+	}
+	return http.StatusGone
+}
+
+// workerPlace is a worker that waits for a place under the limit on live workers.
+type workerPlace struct {
+	functionID string
+	workerID   string
+	since      time.Time
+	// isKnownToWait is set once the log says that every worker is busy, so it says so once.
+	isKnownToWait bool
+}
+
+// idleNoteKind says what a worker's request for its next invocation tells the loop that owns the
+// workers.
+type idleNoteKind int
+
+const (
+	// workerStartedWaiting: the worker has no invocation and may be told to exit to make room.
+	workerStartedWaiting idleNoteKind = iota
+	// workerKeptPlace: the worker was told to exit to make room and took an invocation instead.
+	workerKeptPlace
+)
+
+type idleNote struct {
+	workerID string
+	kind     idleNoteKind
 }
 
 // startBackgroundDeadline rewrites the deadline of an invocation nobody waits on so it counts from

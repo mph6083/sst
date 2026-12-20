@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -85,7 +86,15 @@ func function(ctx context.Context, input input) {
 	workers := map[string]*WorkerInfo{}
 	evts := bus.Subscribe(&watcher.FileChangedEvent{}, &project.CompleteEvent{}, &runtime.BuildInput{}, &FunctionInvokedEvent{}, &FunctionResponseEvent{}, &FunctionErrorEvent{})
 	go fileLogger(input.project)
-	warmWorkers := newWaitingWorkers(emulatorWarmWorkerLimit())
+	warmWorkers := newWaitingWorkers()
+	// idleNotes tells the loop below what the workers' requests for their next invocation saw.
+	idleNotes := make(chan idleNote, 1000)
+	// exitsWhenTold holds the workers that exit when their request for the next invocation is
+	// answered with 410 Gone, and retiring the ones that exit after the invocation they are running.
+	var exitsWhenTold sync.Map
+	var retiring sync.Map
+	// idleSince holds, per worker that waits, when it finished its last invocation.
+	var idleSince sync.Map
 
 	input.server.Mux.HandleFunc(`/lambda/{workerID}/2018-06-01/runtime/invocation/next`, func(w http.ResponseWriter, r *http.Request) {
 		log.Info("got next request", "workerID", r.PathValue("workerID"))
@@ -95,40 +104,71 @@ func function(ctx context.Context, input input) {
 		// the same instant. On AWS Emulator the CLI, which hands the invocations out, tells an idle
 		// worker to exit instead, before the worker's own timer runs out.
 		var idle <-chan time.Time
+		var pollAgain <-chan time.Time
 		var evicted <-chan struct{}
+		var waiting *waitingWorker
 		if input.emulator && r.Header.Get(workerIdleExitHeader) != "" {
-			timer := time.NewTimer(emulatorWorkerIdleLimit(workerID))
-			defer timer.Stop()
-			idle = timer.C
-			waiting := warmWorkers.add(workerID)
+			exitsWhenTold.Store(workerID, true)
+			if _, isRetiring := retiring.Load(workerID); isRetiring {
+				log.Info("worker finished its invocation on the old code, telling it to exit", "workerID", workerID)
+				w.WriteHeader(http.StatusGone)
+				return
+			}
+			// The worker asks again every few minutes while it waits: its idle time runs on.
+			wentIdle, _ := idleSince.LoadOrStore(workerID, time.Now())
+			idleTimer := time.NewTimer(emulatorWorkerIdleLimit(workerID) - time.Since(wentIdle.(time.Time)))
+			defer idleTimer.Stop()
+			idle = idleTimer.C
+			pollTimer := time.NewTimer(workerPollLimit)
+			defer pollTimer.Stop()
+			pollAgain = pollTimer.C
+			waiting = warmWorkers.add(workerID, wentIdle.(time.Time))
 			defer warmWorkers.remove(waiting)
 			evicted = waiting.evict
+			idleNotes <- idleNote{workerID: workerID, kind: workerStartedWaiting}
 		}
 		var reader io.Reader
-		// An invocation queued in the instant the worker is told to exit is handed over instead.
-		endIdleWorker := func(reason string) bool {
-			select {
-			case reader = <-ch:
-				return false
-			default:
-				log.Info("worker idle, telling it to exit", "workerID", workerID, "reason", reason)
-				w.WriteHeader(http.StatusGone)
-				return true
-			}
-		}
+		isAskedToPollAgain := false
+		exitReason := ""
 		select {
 		case <-r.Context().Done():
 			log.Info("worker disconnected", "workerID", workerID)
 			return
 		case <-idle:
-			if endIdleWorker("idle limit") {
-				return
-			}
+			exitReason = "idle limit"
 		case <-evicted:
-			if endIdleWorker("more workers wait than may stay warm") {
+		case <-pollAgain:
+			isAskedToPollAgain = true
+		case reader = <-ch:
+		}
+		if waiting != nil {
+			// Once the worker is off the list of the waiting it can no longer be told to make room,
+			// so what it was told is settled here.
+			warmWorkers.remove(waiting)
+			if reader == nil {
+				// An invocation queued in the instant the wait ended is handed over instead.
+				select {
+				case reader = <-ch:
+				default:
+				}
+			}
+			if reader == nil {
+				answer := idleWorkerAnswer(isAskedToPollAgain, waiting.isEvicted())
+				if answer == http.StatusGone {
+					if waiting.isEvicted() {
+						exitReason = "another function needs its place under the worker limit"
+					}
+					log.Info("worker idle, telling it to exit", "workerID", workerID, "reason", exitReason, "idleMs", time.Since(waiting.since).Milliseconds())
+					idleSince.Delete(workerID)
+				}
+				w.WriteHeader(answer)
 				return
 			}
-		case reader = <-ch:
+			idleSince.Delete(workerID)
+			// Told to exit to make room in the instant it took an invocation: the loop asks another.
+			if waiting.isEvicted() {
+				idleNotes <- idleNote{workerID: workerID, kind: workerKeptPlace}
+			}
 		}
 		log.Info("worker got next request", "workerID", workerID)
 		resp, _ := http.ReadResponse(bufio.NewReader(reader), r)
@@ -335,6 +375,9 @@ func function(ctx context.Context, input input) {
 		}
 		// On AWS Emulator a function is built again by its next invocation. Building every function
 		// here would hold up the invocations of all of them for as long as the builds take.
+		if _, isRetiring := retiring.Load(workerID); isRetiring {
+			return
+		}
 		if !input.emulator && input.project.Runtime.ShouldRunEagerly(target.Runtime) {
 			startWorker(info.FunctionID, workerID)
 		} else {
@@ -388,11 +431,43 @@ func function(ctx context.Context, input input) {
 		}
 	}
 
-	// stopWorkerForNewCode stops a worker whose function is about to be built again. The invocation
-	// it was running ends with it, so its stub is told instead of left to wait for an answer.
+	// stopWorkerForNewCode stops a worker whose function is about to be built again. On AWS Emulator
+	// a worker that is running an invocation is left to finish it on the code it started with: it is
+	// handed no other invocation and exits when it asks for one. A worker that cannot be told to exit
+	// is stopped, and the stub of its invocation is told instead of left to wait for an answer.
 	stopWorkerForNewCode := func(info *WorkerInfo) {
-		if input.emulator && inFlight[info.WorkerID] && info.CurrentRequestID != "" {
-			writeInvocationError(queueKey(info.WorkerID), info.CurrentRequestID, stoppedForNewCodeMessage)
+		if input.emulator && inFlight[info.WorkerID] {
+			if _, isRetiring := retiring.Load(info.WorkerID); isRetiring {
+				return
+			}
+			if _, canBeTold := exitsWhenTold.Load(info.WorkerID); canBeTold {
+				retiring.Store(info.WorkerID, info)
+				log.Warn("code or app changed while an invocation runs, it finishes on the old code", "functionID", info.FunctionID, "workerID", info.WorkerID, "requestID", info.CurrentRequestID)
+				bus.Publish(&FunctionLogEvent{
+					FunctionID: info.FunctionID,
+					WorkerID:   info.WorkerID,
+					RequestID:  info.CurrentRequestID,
+					Line:       finishesOnOldCodeLine,
+				})
+				// An invocation that never ends must not hold its place for good.
+				time.AfterFunc(retiringWorkerLimit, func() {
+					if retired, isRetiring := retiring.Load(info.WorkerID); isRetiring && retired == info {
+						log.Warn("worker did not finish its invocation on the old code, stopping it", "functionID", info.FunctionID, "workerID", info.WorkerID)
+						info.Worker.Stop()
+					}
+				})
+				return
+			}
+			log.Warn("code or app changed while an invocation runs, stopping it", "functionID", info.FunctionID, "workerID", info.WorkerID, "requestID", info.CurrentRequestID)
+			bus.Publish(&FunctionLogEvent{
+				FunctionID: info.FunctionID,
+				WorkerID:   info.WorkerID,
+				RequestID:  info.CurrentRequestID,
+				Line:       stoppedForNewCodeMessage,
+			})
+			if info.CurrentRequestID != "" {
+				writeInvocationError(queueKey(info.WorkerID), info.CurrentRequestID, stoppedForNewCodeMessage)
+			}
 		}
 		info.Worker.Stop()
 	}
@@ -412,27 +487,154 @@ func function(ctx context.Context, input input) {
 	changedDuringBuild := map[string][]string{}
 	deployedDuringBuild := map[string]bool{}
 
-	startWorkerWhenBuilt := func(functionID string, workerID string) {
+	// buildForWorkers builds a function away from this loop and lists the workers to start when
+	// the build ends. A build that is already running takes the workers too.
+	buildForWorkers := func(functionID string, workerIDs ...string) {
+		waiting, isBuilding := awaitingBuild[functionID]
+		for _, workerID := range workerIDs {
+			waiting = appendOnce(waiting, workerID)
+		}
+		if isBuilding {
+			awaitingBuild[functionID] = waiting
+			return
+		}
+		target, ok := targets[functionID]
+		if !ok {
+			return
+		}
+		if waiting == nil {
+			waiting = []string{}
+		}
+		awaitingBuild[functionID] = waiting
+		go func() {
+			build, err := input.project.Runtime.Build(ctx, target)
+			buildResults <- buildResult{functionID: functionID, build: build, err: err}
+		}()
+	}
+
+	// buildAndStartWorker starts a worker, after building its function when no build is at hand.
+	buildAndStartWorker := func(functionID string, workerID string) {
 		if build := builds[functionID]; build != nil {
 			if !runWorker(functionID, workerID, build) {
 				failWaitingInvocations(queueKey(workerID), failedToStartMessage)
 			}
 			return
 		}
-		waiting, isBuilding := awaitingBuild[functionID]
-		awaitingBuild[functionID] = appendOnce(waiting, workerID)
-		if isBuilding {
+		buildForWorkers(functionID, workerID)
+	}
+
+	// On AWS Emulator the number of live workers has a limit, counted over all functions, because
+	// each holds its whole bundle in memory. A worker that would pass the limit waits in placeQueue
+	// for a place: the worker that has waited longest for an invocation is told to exit, and when
+	// every worker is busy the place comes when one finishes. evicting holds the workers told to
+	// exit that have not gone yet.
+	liveWorkerLimit := emulatorLiveWorkerLimit()
+	placeQueue := []workerPlace{}
+	evicting := map[string]bool{}
+
+	// liveOrStarting counts the workers that run and the ones whose function is being built.
+	liveOrStarting := func() int {
+		count := len(workers)
+		for _, workerIDs := range awaitingBuild {
+			for _, workerID := range workerIDs {
+				if _, isRunning := workers[workerID]; !isRunning {
+					count++
+				}
+			}
+		}
+		return count
+	}
+
+	// isPlaceNeeded reports whether a worker that waits for a place still has invocations to take:
+	// its function has no worker that takes any, or has more invocations than workers.
+	isPlaceNeeded := func(place workerPlace) bool {
+		queue := queueKey(place.workerID)
+		running := 0
+		takingInvocations := 0
+		for workerID := range workers {
+			if queueKey(workerID) != queue {
+				continue
+			}
+			running++
+			if _, isRetiring := retiring.Load(workerID); !isRetiring {
+				takingInvocations++
+			}
+		}
+		if takingInvocations == 0 {
+			return true
+		}
+		return place.workerID != queue && wantsExtraWorker(pending[queue], running, workerLimit)
+	}
+
+	// servePlaceQueue starts the workers that wait for a place while there is room, and tells one
+	// idle worker to exit for each that still waits. A function that waits for a place keeps the
+	// workers it has: they take its invocations themselves.
+	servePlaceQueue := func() {
+		stillNeeded := []workerPlace{}
+		for _, place := range placeQueue {
+			if isPlaceNeeded(place) {
+				stillNeeded = append(stillNeeded, place)
+				continue
+			}
+			log.Info("worker limit: another worker took the invocations, no place needed", "functionID", place.functionID, "workerID", place.workerID, "waitedMs", time.Since(place.since).Milliseconds())
+		}
+		placeQueue = stillNeeded
+		for len(placeQueue) > 0 && liveOrStarting() < liveWorkerLimit {
+			place := placeQueue[0]
+			placeQueue = placeQueue[1:]
+			log.Info("worker limit: starting the worker that waited for a place", "functionID", place.functionID, "workerID", place.workerID, "waitedMs", time.Since(place.since).Milliseconds())
+			buildAndStartWorker(place.functionID, place.workerID)
+		}
+		isWaitingForPlace := func(workerID string) bool {
+			for _, place := range placeQueue {
+				if queueKey(place.workerID) == queueKey(workerID) {
+					return true
+				}
+			}
+			return false
+		}
+		for len(placeQueue) > len(evicting) {
+			nextPlace := &placeQueue[len(evicting)]
+			workerID, found := warmWorkers.evictLongestWaiting(isWaitingForPlace)
+			if !found {
+				if !nextPlace.isKnownToWait {
+					nextPlace.isKnownToWait = true
+					log.Info("worker limit: every worker is busy, the invocation waits for one to finish", "functionID", nextPlace.functionID, "workerID", nextPlace.workerID, "live", liveOrStarting(), "limit", liveWorkerLimit, "waiting", len(placeQueue))
+				}
+				return
+			}
+			evicting[workerID] = true
+			log.Info("worker limit: telling the worker that has been idle longest to exit", "workerID", workerID, "for", nextPlace.functionID, "live", liveOrStarting(), "limit", liveWorkerLimit)
+		}
+	}
+
+	// startWorkerWhenBuilt starts a worker once its function is built, when the limit on live
+	// workers has room for it, and otherwise makes it wait for a place.
+	startWorkerWhenBuilt := func(functionID string, workerID string) {
+		if _, isRunning := workers[workerID]; isRunning {
 			return
 		}
-		target, ok := targets[functionID]
-		if !ok {
-			delete(awaitingBuild, functionID)
+		for _, awaited := range awaitingBuild[functionID] {
+			if awaited == workerID {
+				return
+			}
+		}
+		if liveOrStarting() < liveWorkerLimit {
+			buildAndStartWorker(functionID, workerID)
 			return
 		}
-		go func() {
-			build, err := input.project.Runtime.Build(ctx, target)
-			buildResults <- buildResult{functionID: functionID, build: build, err: err}
-		}()
+		for _, place := range placeQueue {
+			if place.workerID == workerID {
+				return
+			}
+		}
+		log.Info("worker limit: reached, the invocation waits for a place", "functionID", functionID, "workerID", workerID, "live", liveOrStarting(), "limit", liveWorkerLimit, "waiting", len(placeQueue)+1)
+		placeQueue = append(placeQueue, workerPlace{functionID: functionID, workerID: workerID, since: time.Now()})
+		// The build holds no worker's memory, so the wait for a place is spent on it.
+		if builds[functionID] == nil {
+			buildForWorkers(functionID)
+		}
+		servePlaceQueue()
 	}
 
 	startExtraWorker := func(queue string) {
@@ -517,6 +719,20 @@ func function(ctx context.Context, input input) {
 					startExtraWorker(queue)
 				}
 			}
+			// A function that cannot be built needs no place, and a build that failed gives back the
+			// place its worker held.
+			if build == nil {
+				stillWaiting := []workerPlace{}
+				for _, place := range placeQueue {
+					if place.functionID != result.functionID {
+						stillWaiting = append(stillWaiting, place)
+						continue
+					}
+					failWaitingInvocations(queueKey(place.workerID), failedToBuildMessage)
+				}
+				placeQueue = stillWaiting
+			}
+			servePlaceQueue()
 		case msg := <-input.msg:
 			switch msg.Type {
 			case bridge.MessageInit:
@@ -536,7 +752,41 @@ func function(ctx context.Context, input input) {
 					// The emulator stub sends its init packet with every invocation.
 					if !input.emulator {
 						log.Error("got reboot but worker already exists", "workerID", workerID, "functionID", init.FunctionID)
+						continue
 					}
+					// The function's own worker is finishing an invocation on old code and takes no
+					// other. A worker with the new code starts beside it, under an extra worker's id.
+					if _, isRetiring := retiring.Load(workerID); !isRetiring {
+						continue
+					}
+					isBeingReplaced := false
+					for candidate := range workers {
+						if _, isCandidateRetiring := retiring.Load(candidate); queueKey(candidate) == workerID && !isCandidateRetiring {
+							isBeingReplaced = true
+						}
+					}
+					for _, awaited := range awaitingBuild[init.FunctionID] {
+						if queueKey(awaited) == workerID {
+							isBeingReplaced = true
+						}
+					}
+					for _, place := range placeQueue {
+						if queueKey(place.workerID) == workerID {
+							isBeingReplaced = true
+						}
+					}
+					if isBeingReplaced {
+						continue
+					}
+					replacementID := extraWorkerID(workerID, func(candidate string) bool {
+						_, taken := workers[candidate]
+						return taken
+					})
+					log.Info("starting a worker with the new code beside the one that is finishing", "workerID", replacementID, "functionID", init.FunctionID)
+					workerEnv[workerID] = append(init.Environment, emulatorWorkerEnv(ctx, input.config)...)
+					workerEnv[workerID] = append(workerEnv[workerID], workerIdleExitSetting(workerID))
+					workerEnv[replacementID] = workerEnv[workerID]
+					startWorkerWhenBuilt(init.FunctionID, replacementID)
 					continue
 				}
 				log.Info("worker init", "workerID", msg.Source, "functionID", init.FunctionID)
@@ -601,9 +851,20 @@ func function(ctx context.Context, input input) {
 				continue
 			}
 
+		case note := <-idleNotes:
+			if note.kind == workerKeptPlace {
+				delete(evicting, note.workerID)
+			}
+			servePlaceQueue()
 		case info := <-workerShutdownChan:
 			log.Info("worker died", "workerID", info.WorkerID)
 			finishInvocation(info.WorkerID)
+			delete(evicting, info.WorkerID)
+			if existing, ok := workers[info.WorkerID]; !ok || existing == info {
+				retiring.Delete(info.WorkerID)
+				exitsWhenTold.Delete(info.WorkerID)
+				idleSince.Delete(info.WorkerID)
+			}
 			existing, ok := workers[info.WorkerID]
 			// only delete if a new worker hasn't already been started
 			if ok && existing == info {
@@ -615,6 +876,7 @@ func function(ctx context.Context, input input) {
 				}
 			}
 			if input.emulator {
+				servePlaceQueue()
 				startWorkerForWaitingInvocations(queueKey(info.WorkerID), info.FunctionID)
 			}
 			break

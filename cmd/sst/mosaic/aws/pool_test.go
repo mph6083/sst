@@ -92,39 +92,60 @@ func TestAWorkersOwnIdleExitIsSetPastTheLongestTheCliLetsItWait(t *testing.T) {
 	}
 }
 
-func isEvicted(entry *waitingWorker) bool {
-	select {
-	case <-entry.evict:
-		return true
-	default:
-		return false
+func spareNoWorker(string) bool { return false }
+
+func TestNoWorkerIsToldToExitUntilRoomIsAskedFor(t *testing.T) {
+	workers := newWaitingWorkers()
+	first := workers.add("first", time.Now())
+	second := workers.add("second", time.Now())
+	if first.isEvicted() || second.isEvicted() {
+		t.Fatal("waiting alone must not cost a worker its place")
 	}
 }
 
-func TestTheWorkerThatHasWaitedLongestIsToldToExitWhenTooManyWait(t *testing.T) {
-	workers := newWaitingWorkers(2)
-	first := workers.add("first")
-	second := workers.add("second")
-	if isEvicted(first) || isEvicted(second) {
-		t.Fatal("no worker may be told to exit while the limit is not passed")
+func TestTheWorkerThatHasWaitedLongestIsToldToExitToMakeRoom(t *testing.T) {
+	workers := newWaitingWorkers()
+	first := workers.add("first", time.Now())
+	second := workers.add("second", time.Now())
+	workerID, found := workers.evictLongestWaiting(spareNoWorker)
+	if !found || workerID != "first" {
+		t.Fatalf("evictLongestWaiting = %q, %v, want first, true", workerID, found)
 	}
-	third := workers.add("third")
-	if !isEvicted(first) {
-		t.Error("the worker that has waited longest must be told to exit")
-	}
-	if isEvicted(second) || isEvicted(third) {
+	if !first.isEvicted() || second.isEvicted() {
 		t.Error("only the worker that has waited longest may be told to exit")
 	}
+	workerID, found = workers.evictLongestWaiting(spareNoWorker)
+	if !found || workerID != "second" {
+		t.Errorf("a second request must reach the next worker, got %q, %v", workerID, found)
+	}
 }
 
-func TestAWorkerThatTookAnInvocationNoLongerCountsAsWaiting(t *testing.T) {
-	workers := newWaitingWorkers(2)
-	first := workers.add("first")
-	second := workers.add("second")
-	workers.remove(first)
-	third := workers.add("third")
-	if isEvicted(first) || isEvicted(second) || isEvicted(third) {
-		t.Error("two workers wait, which the limit allows, so none may be told to exit")
+func TestNoWorkerCanMakeRoomWhenEveryWorkerIsBusy(t *testing.T) {
+	workers := newWaitingWorkers()
+	busy := workers.add("busy", time.Now())
+	workers.remove(busy)
+	if workerID, found := workers.evictLongestWaiting(spareNoWorker); found {
+		t.Errorf("a worker that took an invocation must not be told to exit, got %q", workerID)
+	}
+	if busy.isEvicted() {
+		t.Error("a worker that took an invocation must not be told to exit")
+	}
+}
+
+func TestASparedWorkerKeepsItsPlaceAndTheNextLongestWaitingExits(t *testing.T) {
+	workers := newWaitingWorkers()
+	spared := workers.add("orders", time.Now())
+	other := workers.add("billing", time.Now())
+	isOrdersWorker := func(workerID string) bool { return workerID == "orders" }
+	workerID, found := workers.evictLongestWaiting(isOrdersWorker)
+	if !found || workerID != "billing" {
+		t.Fatalf("evictLongestWaiting = %q, %v, want billing, true", workerID, found)
+	}
+	if spared.isEvicted() || !other.isEvicted() {
+		t.Error("the spared worker must stay and the other must be told to exit")
+	}
+	if workerID, found := workers.evictLongestWaiting(isOrdersWorker); found {
+		t.Errorf("only a spared worker waits, so none may be told to exit, got %q", workerID)
 	}
 }
 
@@ -135,12 +156,39 @@ func TestAppendOnceKeepsAValueTheListAlreadyHolds(t *testing.T) {
 	}
 }
 
-func TestEmulatorWarmWorkerLimit(t *testing.T) {
-	cases := map[string]int{"": defaultEmulatorWarmWorkerLimit, "8": 8, "0": defaultEmulatorWarmWorkerLimit, "lots": defaultEmulatorWarmWorkerLimit}
+func TestAWorkerThatAsksAgainKeepsThePlaceOfTheTimeItWentIdle(t *testing.T) {
+	workers := newWaitingWorkers()
+	wentIdleFirst := time.Now().Add(-10 * time.Minute)
+	recent := workers.add("recent", time.Now())
+	// The worker that went idle first asks again after the other one started to wait.
+	longIdle := workers.add("longIdle", wentIdleFirst)
+	workerID, found := workers.evictLongestWaiting(spareNoWorker)
+	if !found || workerID != "longIdle" {
+		t.Fatalf("evictLongestWaiting = %q, %v, want longIdle, true", workerID, found)
+	}
+	if !longIdle.isEvicted() || recent.isEvicted() {
+		t.Error("the worker that has been idle longest must be the one told to exit")
+	}
+}
+
+func TestIdleWorkerAnswer(t *testing.T) {
+	if got := idleWorkerAnswer(true, false); got != http.StatusNoContent {
+		t.Errorf("a worker whose wait is only long must be told to ask again, got %d", got)
+	}
+	if got := idleWorkerAnswer(true, true); got != http.StatusGone {
+		t.Errorf("a worker told to make room must exit even when its wait was also long, got %d", got)
+	}
+	if got := idleWorkerAnswer(false, false); got != http.StatusGone {
+		t.Errorf("a worker past its idle limit must exit, got %d", got)
+	}
+}
+
+func TestEmulatorLiveWorkerLimit(t *testing.T) {
+	cases := map[string]int{"": defaultEmulatorLiveWorkerLimit, "8": 8, "0": defaultEmulatorLiveWorkerLimit, "lots": defaultEmulatorLiveWorkerLimit}
 	for value, want := range cases {
-		t.Setenv(emulatorWarmWorkerLimitEnv, value)
-		if got := emulatorWarmWorkerLimit(); got != want {
-			t.Errorf("emulatorWarmWorkerLimit with %q = %d, want %d", value, got, want)
+		t.Setenv(emulatorLiveWorkerLimitEnv, value)
+		if got := emulatorLiveWorkerLimit(); got != want {
+			t.Errorf("emulatorLiveWorkerLimit with %q = %d, want %d", value, got, want)
 		}
 	}
 }
