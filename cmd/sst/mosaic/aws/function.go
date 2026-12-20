@@ -432,16 +432,22 @@ func function(ctx context.Context, input input) {
 	}
 
 	// stopWorkerForNewCode stops a worker whose function is about to be built again. On AWS Emulator
-	// a worker that is running an invocation is left to finish it on the code it started with: it is
-	// handed no other invocation and exits when it asks for one. A worker that cannot be told to exit
-	// is stopped, and the stub of its invocation is told instead of left to wait for an answer.
+	// a worker that is waiting for an invocation is stopped. One that is running an invocation or is
+	// between two is left to finish on the code it started with and exits when it asks for the next.
+	// A worker that cannot be told to exit is stopped, and the stub of its invocation is told.
 	stopWorkerForNewCode := func(info *WorkerInfo) {
-		if input.emulator && inFlight[info.WorkerID] {
+		if !input.emulator {
+			info.Worker.Stop()
+			return
+		}
+		_, canBeTold := exitsWhenTold.Load(info.WorkerID)
+		action := codeChangeActionFor(canBeTold, warmWorkers.isWaiting(info.WorkerID), inFlight[info.WorkerID])
+		if action == retireWorker {
 			if _, isRetiring := retiring.Load(info.WorkerID); isRetiring {
 				return
 			}
-			if _, canBeTold := exitsWhenTold.Load(info.WorkerID); canBeTold {
-				retiring.Store(info.WorkerID, info)
+			retiring.Store(info.WorkerID, info)
+			if inFlight[info.WorkerID] {
 				log.Warn("code or app changed while an invocation runs, it finishes on the old code", "functionID", info.FunctionID, "workerID", info.WorkerID, "requestID", info.CurrentRequestID)
 				bus.Publish(&FunctionLogEvent{
 					FunctionID: info.FunctionID,
@@ -449,15 +455,20 @@ func function(ctx context.Context, input input) {
 					RequestID:  info.CurrentRequestID,
 					Line:       finishesOnOldCodeLine,
 				})
-				// An invocation that never ends must not hold its place for good.
-				time.AfterFunc(retiringWorkerLimit, func() {
-					if retired, isRetiring := retiring.Load(info.WorkerID); isRetiring && retired == info {
-						log.Warn("worker did not finish its invocation on the old code, stopping it", "functionID", info.FunctionID, "workerID", info.WorkerID)
-						info.Worker.Stop()
-					}
-				})
-				return
+			} else {
+				// The request id may be of a finished invocation, whose log must not be opened again.
+				log.Info("code or app changed, the worker exits when it asks for its next invocation", "functionID", info.FunctionID, "workerID", info.WorkerID)
 			}
+			// An invocation that never ends must not hold its place for good.
+			time.AfterFunc(retiringWorkerLimit, func() {
+				if retired, isRetiring := retiring.Load(info.WorkerID); isRetiring && retired == info {
+					log.Warn("worker did not finish its invocation on the old code, stopping it", "functionID", info.FunctionID, "workerID", info.WorkerID)
+					info.Worker.Stop()
+				}
+			})
+			return
+		}
+		if action == stopWorkerUnderInvocation {
 			log.Warn("code or app changed while an invocation runs, stopping it", "functionID", info.FunctionID, "workerID", info.WorkerID, "requestID", info.CurrentRequestID)
 			bus.Publish(&FunctionLogEvent{
 				FunctionID: info.FunctionID,

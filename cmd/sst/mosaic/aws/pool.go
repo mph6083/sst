@@ -215,6 +215,50 @@ func (w *waitingWorkers) remove(entry *waitingWorker) {
 	}
 }
 
+// isWaiting reports whether a worker is waiting for an invocation right now.
+func (w *waitingWorkers) isWaiting(workerID string) bool {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	for _, candidate := range w.waiting {
+		if candidate.workerID == workerID {
+			return true
+		}
+	}
+	return false
+}
+
+// codeChangeAction is what happens to a live worker on AWS Emulator when its function's code or
+// the app changes.
+type codeChangeAction int
+
+const (
+	// stopIdleWorker: the worker runs nothing, so it is stopped.
+	stopIdleWorker codeChangeAction = iota
+	// retireWorker: the worker finishes what it runs on the old code and exits when it asks for its
+	// next invocation.
+	retireWorker
+	// stopWorkerUnderInvocation: the worker cannot be told to exit, so it is stopped and its
+	// invocation's stub is told.
+	stopWorkerUnderInvocation
+)
+
+// codeChangeActionFor decides what happens to a worker when its function's code or the app
+// changes. Whether a worker that can be told to exit is waiting comes from its request for the
+// next invocation, which is up to date. isInFlight comes from the invoked and response events,
+// which arrive a moment late, so it decides only for a worker that cannot be told.
+func codeChangeActionFor(canBeTold bool, isWaiting bool, isInFlight bool) codeChangeAction {
+	if canBeTold {
+		if isWaiting {
+			return stopIdleWorker
+		}
+		return retireWorker
+	}
+	if isInFlight {
+		return stopWorkerUnderInvocation
+	}
+	return stopIdleWorker
+}
+
 // idleWorkerAnswer is what the CLI answers a worker whose wait for an invocation ended without one.
 func idleWorkerAnswer(isAskedToPollAgain bool, isEvicted bool) int {
 	if isAskedToPollAgain && !isEvicted {

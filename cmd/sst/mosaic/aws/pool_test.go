@@ -225,3 +225,57 @@ func TestABackgroundTimeoutThatIsNotANumberLeavesTheDeadlineAlone(t *testing.T) 
 		t.Errorf("deadline = %s, want the stub's 900000", got)
 	}
 }
+
+func TestAWorkerIsWaitingFromAddUntilRemove(t *testing.T) {
+	workers := newWaitingWorkers()
+	entry := workers.add("orders", time.Now())
+	if !workers.isWaiting("orders") {
+		t.Error("a worker that was added must be waiting")
+	}
+	workers.remove(entry)
+	if workers.isWaiting("orders") {
+		t.Error("a worker that was removed must not be waiting")
+	}
+}
+
+func TestAWorkerToldToExitToMakeRoomIsNoLongerWaiting(t *testing.T) {
+	workers := newWaitingWorkers()
+	workers.add("orders", time.Now())
+	if _, found := workers.evictLongestWaiting(spareNoWorker); !found {
+		t.Fatal("the waiting worker must be told to exit")
+	}
+	if workers.isWaiting("orders") {
+		t.Error("a worker told to exit to make room must not be waiting")
+	}
+}
+
+func TestAnUnknownWorkerIsNotWaiting(t *testing.T) {
+	workers := newWaitingWorkers()
+	workers.add("orders", time.Now())
+	if workers.isWaiting("billing") {
+		t.Error("a worker that never waited must not be waiting")
+	}
+}
+
+func TestCodeChangeActionFor(t *testing.T) {
+	cases := []struct {
+		name       string
+		canBeTold  bool
+		isWaiting  bool
+		isInFlight bool
+		want       codeChangeAction
+	}{
+		{"a worker that can be told and runs an invocation is retired", true, false, true, retireWorker},
+		{"a worker that can be told and is between two invocations is retired", true, false, false, retireWorker},
+		{"a worker that can be told and waits is stopped as idle", true, true, false, stopIdleWorker},
+		{"a waiting worker still flagged in flight is stopped as idle", true, true, true, stopIdleWorker},
+		{"a worker that cannot be told and runs an invocation is stopped under it", false, false, true, stopWorkerUnderInvocation},
+		{"a worker that cannot be told and runs nothing is stopped as idle", false, false, false, stopIdleWorker},
+	}
+	for _, testCase := range cases {
+		got := codeChangeActionFor(testCase.canBeTold, testCase.isWaiting, testCase.isInFlight)
+		if got != testCase.want {
+			t.Errorf("%s: codeChangeActionFor(%v, %v, %v) = %d, want %d", testCase.name, testCase.canBeTold, testCase.isWaiting, testCase.isInFlight, got, testCase.want)
+		}
+	}
+}
