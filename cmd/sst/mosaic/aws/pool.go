@@ -32,8 +32,10 @@ const (
 	// emulatorWorkerIdleLimitEnv overrides defaultEmulatorWorkerIdleLimit, in seconds.
 	emulatorWorkerIdleLimitEnv = "SST_EMULATOR_WORKER_IDLE_SECONDS"
 	// emulatorExtraWorkerIdleLimit is how long an extra worker waits. Extra workers exist for a burst
-	// of overlapping invocations and are not worth their memory once it has passed.
-	emulatorExtraWorkerIdleLimit = 45 * time.Second
+	// of overlapping invocations. Bursts repeat, the calls of a page that is opened again or the
+	// schedules of the next minute, so an extra worker outlives a few quiet minutes: starting three
+	// of them for every burst costs more than keeping them.
+	emulatorExtraWorkerIdleLimit = 5 * time.Minute
 	// defaultEmulatorWarmWorkerLimit is how many workers may wait for an invocation at once. A worker
 	// holds its whole bundle in memory, so the number that wait is what bounds the memory live
 	// functions take. Past the limit the worker that has waited longest is told to exit.

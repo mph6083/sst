@@ -533,7 +533,10 @@ func function(ctx context.Context, input input) {
 				}
 				workerID := msg.Source
 				if _, ok := workers[workerID]; ok {
-					log.Error("got reboot but worker already exists", "workerID", workerID, "functionID", init.FunctionID)
+					// The emulator stub sends its init packet with every invocation.
+					if !input.emulator {
+						log.Error("got reboot but worker already exists", "workerID", workerID, "functionID", init.FunctionID)
+					}
 					continue
 				}
 				log.Info("worker init", "workerID", msg.Source, "functionID", init.FunctionID)
